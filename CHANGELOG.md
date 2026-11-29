@@ -18,8 +18,8 @@ All notable changes to Quarry are documented here. The format follows
   an error, the clip is transcribed locally if the `[whisper]` extra is installed, and the
   stage record carries the reason. With neither, the stage fails as before.
 - **Segments a server marks as probably not speech are dropped** (`max_no_speech_prob`,
-  default 0.6). A server's own filter still returned invented words over a music-only clip,
-  flagged 0.87. The language a server reports is ignored when no segments came back:
+  default 0.8). A server's own filter still returned invented words over a music-only clip,
+  flagged 0.87; across 184 reels real speech never scored above 0.60. The language a server reports is ignored when no segments came back:
   whisper.cpp repeats the previous request's.
 - `quarry doctor` checks that the configured service answers on `/health`.
 

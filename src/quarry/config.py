@@ -149,6 +149,9 @@ class SpeechConfig:
     # With the filter on, under this many seconds of voice the words are withheld.
     min_speech_seconds: float = 5.0
     # Language to retry in when detection is doubtful ("" never retries).
+    # 0.6 suits the local `small` model. large-v3 on a service was wrong at 0.77 (an English
+    # reel heard as Italian) and never below 0.94 when right about a non-English one, over
+    # 184 reels: with a service, 0.8 is the better setting.
     fallback_language: str = ""
     min_language_probability: float = 0.6
     # A transcription service with OpenAI's /v1/audio/transcriptions route, e.g.
@@ -159,7 +162,7 @@ class SpeechConfig:
     service_timeout: float = 300.0
     # Service segments with a higher no_speech_prob are dropped: a server's own filter can
     # still return invented words over music.
-    max_no_speech_prob: float = 0.6
+    max_no_speech_prob: float = 0.8
 
 
 @dataclass
@@ -479,14 +482,15 @@ model = "small"               # faster-whisper model ("base" is faster and mishe
 vad_filter = true             # drop non-speech first; without it the model writes words over music
 min_speech_seconds = 5.0      # under this much detected voice the words are withheld
 fallback_language = ""        # retry in this language when detection is doubtful, e.g. "en"
-min_language_probability = 0.6
+min_language_probability = 0.6  # with a large model on a service use 0.8: it was
+                              # confidently wrong at 0.77
 service_url = ""              # a transcription service with OpenAI's /v1/audio/transcriptions
                               # route, e.g. "http://10.10.10.1:9000". "" = local model only.
                               # If it fails, the local model (when installed) is used and
                               # the stage record says so
 service_model = ""            # what the service runs, for the record (it does not report it)
 service_timeout = 300.0
-max_no_speech_prob = 0.6      # drop service segments it marks as probably not speech
+max_no_speech_prob = 0.8      # drop service segments it marks as probably not speech
 
 [canary]
 urls = []                     # one real, stable source per adapter you rely on, chosen so
