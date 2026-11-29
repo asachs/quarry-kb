@@ -9,6 +9,7 @@ from quarry import config, frames, lint, transcribe
 from quarry.adapters.instagram import InstagramAdapter
 from quarry.cli import main
 from quarry.config import InstagramConfig, SpeechConfig
+from quarry.errors import QuarryError
 
 # --- speech -----------------------------------------------------------------
 
@@ -214,3 +215,170 @@ def test_lint_unmanaged_check_is_off_by_default_and_can_gate(chtmp: Path):
         '[lint]\nmanaged_since = "2026-11-27"\nfail_on = ["unmanaged_raw"]\n'
     )
     assert main(["lint"]) == 1
+
+
+# --- the transcription service ------------------------------------------------------------
+
+
+def _service(monkeypatch, replies, local=False):
+    """replies: successive JSON replies (or exceptions) from the service."""
+    sent = []
+    monkeypatch.setattr(transcribe, "available", lambda: local)
+    monkeypatch.setattr(transcribe, "_upload", lambda path: (b"flac", "audio.flac"))
+
+    def post(url, fields, payload, name, timeout):
+        sent.append({"url": url, **fields})
+        reply = replies[min(len(sent) - 1, len(replies) - 1)]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(transcribe, "_post", post)
+    return sent
+
+
+def _seg(text, start, end, nsp=0.01):
+    return {"text": text, "start": start, "end": end, "no_speech_prob": nsp}
+
+
+SVC = SpeechConfig(service_url="http://stt:9000", service_model="large-v3")
+
+
+def test_service_transcribes_and_records_where(monkeypatch):
+    sent = _service(
+        monkeypatch,
+        [
+            {
+                "language": "english",
+                "duration": 30.0,
+                "language_probabilities": {"en": 0.99},
+                "segments": [_seg(" Hello there,\n", 0, 6), _seg(" this is speech.", 6, 14)],
+            }
+        ],
+    )
+    t = transcribe.transcribe("a.mp4", SVC)
+    assert t == "Hello there, this is speech."
+    assert (t.backend, t.language, t.model) == ("service", "en", "large-v3")
+    assert t.speech_seconds == 14 and t.duration == 30
+    assert sent[0]["url"] == "http://stt:9000/v1/audio/transcriptions"
+    assert (
+        sent[0]["vad"] == "true" and sent[0]["vad_filter"] == "true" and "language" not in sent[0]
+    )
+    assert "model large-v3 on the transcription service" in t.describe()
+    assert transcribe.usable(SVC) and not transcribe.usable(SpeechConfig())
+
+
+def test_service_segments_marked_not_speech_are_dropped(monkeypatch):
+    # a faster-whisper server returned invented words for a music-only reel, flagged 0.87
+    _service(
+        monkeypatch,
+        [
+            {
+                "language": "ru",
+                "duration": 26.0,
+                "segments": [_seg("Субтитры создавал", 0, 26, 0.87)],
+            }
+        ],
+    )
+    t = transcribe.transcribe("a.mp4", SVC)
+    assert t == "" and t.dropped_segments == 1 and t.language == ""
+    assert t.describe().startswith("no speech in the 26 s clip")
+
+
+def test_service_language_is_ignored_when_nothing_was_heard(monkeypatch):
+    # whisper.cpp repeats the previous request's language when it finds no segments
+    _service(
+        monkeypatch,
+        [{"language": "italian", "detected_language_probability": 0.77, "duration": 26.0,
+          "language_probabilities": {"it": 0.77}, "segments": []}],
+    )  # fmt: skip
+    t = transcribe.transcribe("a.mp4", SVC)
+    assert t == "" and t.language == "" and t.language_probability == 0.0
+
+
+def test_service_doubtful_language_is_retried_and_short_voice_withheld(monkeypatch):
+    sent = _service(
+        monkeypatch,
+        [
+            {
+                "duration": 31.0,
+                "language_probabilities": {"it": 0.5},
+                "segments": [_seg("cosa", 0, 20)],
+            },
+            {
+                "duration": 31.0,
+                "language_probabilities": {"it": 0.5},
+                "segments": [_seg("what", 0, 20)],
+            },
+        ],
+    )
+    cfg = SpeechConfig(service_url="http://stt:9000/v1/", fallback_language="en")
+    t = transcribe.transcribe("a.mp4", cfg)
+    assert t == "what" and t.forced_language == "en" and t.language == "en"
+    assert sent[1]["language"] == "en" and sent[0]["url"].endswith("/v1/audio/transcriptions")
+    assert t.model == "service default"
+    _service(monkeypatch, [{"duration": 20.0, "segments": [_seg("you", 3, 4)]}])
+    assert transcribe.transcribe("a.mp4", SVC).withheld.startswith("1.0 s of voice")
+
+
+def test_service_failure_falls_back_to_the_local_model(monkeypatch):
+    calls = _speech(monkeypatch, [("local words here", _info())])
+    monkeypatch.setattr(transcribe, "_upload", lambda path: (b"x", "a.flac"))
+
+    def down(*a, **k):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(transcribe, "_post", down)
+    t = transcribe.transcribe("a.mp4", SVC)
+    assert t == "local words here" and t.backend == "local" and len(calls) == 1
+    assert "OSError: connection refused" in t.service_error
+    assert "the transcription service was not used" in t.describe()
+    assert t.model == "small"
+
+
+def test_service_failure_without_a_local_model_raises(monkeypatch):
+    _service(monkeypatch, [{"error": "model not loaded"}])
+    with pytest.raises(QuarryError, match="transcription service failed"):
+        transcribe.transcribe("a.mp4", SVC)
+    # a reply with no segments (plain text) is still a transcript
+    _service(monkeypatch, [{"text": " plain reply "}])
+    assert (
+        transcribe.transcribe("a.mp4", SpeechConfig(service_url="http://s", vad_filter=False))
+        == "plain reply"
+    )
+
+
+def test_post_builds_a_multipart_form_and_service_check_reports(monkeypatch):
+    import io
+    import urllib.request
+
+    seen = {}
+
+    class Resp(io.BytesIO):
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def urlopen(req, timeout=None):
+        if isinstance(req, str):
+            seen["health"] = req
+            return Resp(b"{}")
+        seen["body"], seen["type"] = req.data, req.headers["Content-type"]
+        return Resp(b'{"text": "ok"}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    assert transcribe._post("http://s/x", {"vad": "true"}, b"BYTES", "a.flac", 5) == {"text": "ok"}
+    assert b'name="vad"\r\n\r\ntrue' in seen["body"] and b'filename="a.flac"' in seen["body"]
+    assert b"BYTES" in seen["body"] and seen["type"].startswith("multipart/form-data; boundary=")
+    assert transcribe.service_check(SpeechConfig(service_url="http://s:9000/v1/")) is None
+    assert seen["health"] == "http://s:9000/health"
+
+    def refuse(req, timeout=None):
+        raise OSError("refused")
+
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    assert "OSError: refused" in transcribe.service_check(SVC)

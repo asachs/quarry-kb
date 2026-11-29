@@ -151,6 +151,15 @@ class SpeechConfig:
     # Language to retry in when detection is doubtful ("" never retries).
     fallback_language: str = ""
     min_language_probability: float = 0.6
+    # A transcription service with OpenAI's /v1/audio/transcriptions route, e.g.
+    # "http://10.10.10.1:9000". "" uses the local model only. When the service fails the
+    # local model (if installed) transcribes instead and the stage record says so.
+    service_url: str = ""
+    service_model: str = ""  # what the service runs, for the record only (it does not say)
+    service_timeout: float = 300.0
+    # Service segments with a higher no_speech_prob are dropped: a server's own filter can
+    # still return invented words over music.
+    max_no_speech_prob: float = 0.6
 
 
 @dataclass
@@ -471,6 +480,13 @@ vad_filter = true             # drop non-speech first; without it the model writ
 min_speech_seconds = 5.0      # under this much detected voice the words are withheld
 fallback_language = ""        # retry in this language when detection is doubtful, e.g. "en"
 min_language_probability = 0.6
+service_url = ""              # a transcription service with OpenAI's /v1/audio/transcriptions
+                              # route, e.g. "http://10.10.10.1:9000". "" = local model only.
+                              # If it fails, the local model (when installed) is used and
+                              # the stage record says so
+service_model = ""            # what the service runs, for the record (it does not report it)
+service_timeout = 300.0
+max_no_speech_prob = 0.6      # drop service segments it marks as probably not speech
 
 [canary]
 urls = []                     # one real, stable source per adapter you rely on, chosen so

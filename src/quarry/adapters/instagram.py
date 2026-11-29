@@ -447,7 +447,7 @@ class InstagramAdapter(Adapter):
                         )
             else:
                 stages.append(capture.stage("video", capture.SKIPPED, "media = false"))
-            if transcribe.available():
+            if transcribe.usable(self._speech()):
                 heard = bool(video)
                 try:
                     if video:
@@ -486,7 +486,7 @@ class InstagramAdapter(Adapter):
                         )
                         data = {
                             k: getattr(transcript, k)
-                            for k in ("speech_seconds", "duration", "language", "model")
+                            for k in ("speech_seconds", "duration", "language", "model", "backend")
                             if getattr(transcript, k, None)
                         }
                         stages.append(

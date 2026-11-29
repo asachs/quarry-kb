@@ -4,6 +4,25 @@ All notable changes to Quarry are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Quarry adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0]
+
+### Added
+- **Speech can be transcribed by a service.** `[speech] service_url` names a server with
+  OpenAI's `POST /v1/audio/transcriptions` route (tested against whisper.cpp's
+  `whisper-server` and a faster-whisper server). The clip's sound is sent as 16 kHz mono
+  FLAC; a reel takes a second or two on a GPU with large-v3 where the local `small` model
+  on a CPU takes most of a minute. The same rules apply as for the local model (too little
+  voice is withheld, a doubtful language is retried), and the stage record says which one
+  did the work (`backend`), with `service_model` as the model's name.
+- **The local model is the fallback.** When the service is down, times out or answers with
+  an error, the clip is transcribed locally if the `[whisper]` extra is installed, and the
+  stage record carries the reason. With neither, the stage fails as before.
+- **Segments a server marks as probably not speech are dropped** (`max_no_speech_prob`,
+  default 0.6). A server's own filter still returned invented words over a music-only clip,
+  flagged 0.87. The language a server reports is ignored when no segments came back:
+  whisper.cpp repeats the previous request's.
+- `quarry doctor` checks that the configured service answers on `/health`.
+
 ## [0.10.0]
 
 The next three changes from the review of the capture stage: what a reel's audio and

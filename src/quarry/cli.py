@@ -233,6 +233,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             f"{why} — try: pip install 'av<19' in Quarry's environment",
             hard=False,
         )
+    if enabled & {"youtube", "instagram"} and cfg.speech.service_url:
+        why = transcribe.service_check(cfg.speech)
+        check(
+            f"transcription service answers ({cfg.speech.service_url})",
+            why is None,
+            f"{why} — clips are transcribed by the local model meanwhile"
+            if transcribe.available()
+            else f"{why} — and the local model is not installed, so clips get no transcript",
+            hard=False,
+        )
     backend, status = discovery.check(cfg)
     check(
         f"discovery backend ({cfg.discovery.backend})",
