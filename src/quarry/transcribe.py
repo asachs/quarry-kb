@@ -1,7 +1,13 @@
-"""Local speech-to-text via faster-whisper — the no-LLM, no-key audio extractor.
+"""Speech-to-text for the youtube (no-captions) and instagram adapters.
 
-A deterministic *local* model (not an LLM, no API key), shipped behind the
-``[whisper]`` extra. Used by the youtube (no-captions) and instagram adapters.
+Two ways to get words out of audio, the same rules applied to both:
+
+- **A transcription service** (``[speech] service_url``): any server with OpenAI's
+  ``POST /v1/audio/transcriptions`` route, such as whisper.cpp's ``whisper-server`` on a GPU.
+  A large model there takes a second or two per reel.
+- **The local model**: faster-whisper on the CPU, behind the ``[whisper]`` extra. No server,
+  no key. It is also the fallback: when the service is down or refuses, the clip is
+  transcribed locally and the stage record says so.
 """
 
 from __future__ import annotations
@@ -28,9 +34,25 @@ class Heard(str):
     model: str = ""
     forced_language: str = ""
     withheld: str = ""
+    backend: str = "local"  # "local", or "service" when the transcription service did it
+    dropped_segments: int = 0  # segments the service itself marked as probably not speech
+    service_error: str = ""  # why the service was not used, when it was configured
 
     def describe(self) -> str:
         """One line for a stage record."""
+        return self._describe() + self._where()
+
+    def _where(self) -> str:
+        if self.service_error:
+            return (
+                f"; the transcription service was not used ({self.service_error}), "
+                "so the local model did this"
+            )
+        if self.backend == "service" and self.dropped_segments:
+            return f"; {self.dropped_segments} segments marked as probably not speech left out"
+        return ""
+
+    def _describe(self) -> str:
         if self.withheld:
             return self.withheld
         if not self:
@@ -52,8 +74,9 @@ class Heard(str):
             else ""
         )
         tail = f"; {how}" if how else ""
+        on = " on the transcription service" if self.backend == "service" else ""
         return (
-            f"{len(self.split())} words; {heard}model {self.model or 'unknown'}{tail}; "
+            f"{len(self.split())} words; {heard}model {self.model or 'unknown'}{on}{tail}; "
             "machine transcript, names and numbers may be misheard"
         )
 
@@ -62,6 +85,12 @@ def available() -> bool:
     import importlib.util
 
     return importlib.util.find_spec("faster_whisper") is not None
+
+
+def usable(speech=None) -> bool:
+    """Whether a clip can be transcribed at all: a service is configured, or the local
+    model is installed."""
+    return bool(getattr(speech, "service_url", "")) or available()
 
 
 def _samples(audio_path: str):  # pragma: no cover - ffmpeg/numpy
@@ -99,8 +128,145 @@ def _recognise(audio, speech, language):  # pragma: no cover - model
     return " ".join(seg.text.strip() for seg in segments).strip(), info
 
 
+class _Info:
+    """What a recognition pass reports besides the words (the shape faster-whisper uses)."""
+
+    def __init__(self, **kw):
+        self.language = ""
+        self.language_probability = 0.0
+        self.duration = 0.0
+        self.duration_after_vad = 0.0
+        self.dropped = 0
+        self.__dict__.update(kw)
+
+
+def _upload(audio_path: str) -> tuple[bytes, str]:  # pragma: no cover - ffmpeg
+    """The bytes to send and a file name for them: 16 kHz mono FLAC when ffmpeg is installed
+    (a reel's video track is most of its size and the server only wants the sound),
+    otherwise the file as it is."""
+    import os
+    import shutil
+    import subprocess
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        done = subprocess.run(
+            [ffmpeg, "-v", "error", "-nostdin", "-i", audio_path, "-vn", "-ac", "1",
+             "-ar", str(_RATE), "-f", "flac", "-"],
+            capture_output=True,
+        )  # fmt: skip
+        if done.returncode == 0 and done.stdout:
+            return done.stdout, "audio.flac"
+        detail = done.stderr.decode("utf-8", "replace").strip()[-200:]
+        raise QuarryError(f"ffmpeg could not decode the audio: {detail}")
+    with open(audio_path, "rb") as f:
+        return f.read(), os.path.basename(audio_path)
+
+
+def _post(url: str, fields: dict[str, str], payload: bytes, name: str, timeout: float) -> dict:
+    """POST a multipart form with one file and return the JSON reply."""
+    import json
+    import urllib.request
+    import uuid
+
+    boundary = uuid.uuid4().hex
+    body = b""
+    for k, v in fields.items():
+        body += (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'
+        ).encode()
+    body += (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
+        "Content-Type: application/octet-stream\r\n\r\n"
+    ).encode()
+    body += payload + f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request(  # noqa: S310 - the URL comes from the user's own config
+        url, data=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _endpoint(service_url: str) -> str:
+    base = service_url.rstrip("/")
+    return base if base.endswith("/audio/transcriptions") else f"{base}/v1/audio/transcriptions"
+
+
+def _remote(payload: tuple[bytes, str], speech, language):
+    """One recognition pass on the service. Returns ``(text, info)`` like ``_recognise``.
+
+    Three things measured on whisper.cpp's server and faster-whisper servers shape this:
+
+    - A server's own non-speech filter is not a guarantee. One returned invented words over
+      a music-only clip, with ``no_speech_prob`` 0.87 on the segment. Segments above
+      ``max_no_speech_prob`` are dropped here whatever the server's filter did.
+    - With no speech found, the language fields repeat the previous request's. They are
+      ignored unless segments came back.
+    - Servers name the filter differently (``vad`` on whisper.cpp, ``vad_filter`` on
+      faster-whisper servers), so both are sent.
+    """
+    data, name = payload
+    on = "true" if speech.vad_filter else "false"
+    fields = {"response_format": "verbose_json", "vad": on, "vad_filter": on}
+    if language:
+        fields["language"] = language
+    reply = _post(_endpoint(speech.service_url), fields, data, name, speech.service_timeout)
+    if not isinstance(reply, dict) or "error" in reply:
+        raise QuarryError(f"the service answered with an error: {str(reply)[:160]}")
+    segments = reply.get("segments")
+    if segments is None:  # a plain {"text": ...} reply: nothing to filter on
+        segments = [{"text": reply.get("text", ""), "start": 0.0, "end": 0.0}]
+    kept = [
+        s
+        for s in segments
+        if str(s.get("text", "")).strip()
+        and float(s.get("no_speech_prob", 0.0) or 0.0) <= speech.max_no_speech_prob
+    ]
+    text = " ".join(str(s["text"]).strip() for s in kept).strip()
+    duration = float(reply.get("duration", 0.0) or 0.0)
+    voiced = sum(max(float(s.get("end", 0)) - float(s.get("start", 0)), 0.0) for s in kept)
+    info = _Info(
+        duration=duration,
+        # no server reports how much the filter kept; the segments' own length stands in
+        duration_after_vad=min(voiced, duration) if duration else voiced,
+        dropped=sum(1 for s in segments if str(s.get("text", "")).strip()) - len(kept),
+    )
+    if kept:
+        probs = reply.get("language_probabilities")
+        if isinstance(probs, dict) and probs:  # whisper.cpp: {"en": 0.99}, the code we want
+            code = max(probs, key=lambda k: probs[k])
+            info.language, info.language_probability = code, float(probs[code])
+        else:
+            info.language = str(reply.get("language", "") or "")
+            info.language_probability = float(
+                reply.get("detected_language_probability", 0.0)
+                or reply.get("language_probability", 0.0)
+                or (1.0 if language else 0.0)  # not reported: do not call it doubtful
+            )
+        if language:
+            info.language = language
+    return text, info
+
+
+def service_check(speech, timeout: float = 5.0) -> str | None:
+    """Why the configured service cannot be reached right now, or ``None``."""
+    import urllib.request
+
+    base = speech.service_url.rstrip("/")
+    for cut in ("/v1/audio/transcriptions", "/audio/transcriptions", "/v1"):
+        if base.endswith(cut):
+            base = base[: -len(cut)]
+            break
+    try:
+        with urllib.request.urlopen(f"{base}/health", timeout=timeout) as resp:  # noqa: S310
+            return None if resp.status == 200 else f"HTTP {resp.status} from {base}/health"
+    except Exception as e:  # noqa: BLE001 - report whatever broke
+        return f"{base}/health: {type(e).__name__}: {' '.join(str(e).split())[:120]}"
+
+
 def transcribe(audio_path: str, speech=None, model: str | None = None) -> Heard:
-    """Transcribe an audio or video file. Raises if the [whisper] extra is absent.
+    """Transcribe an audio or video file. Raises if no service is configured and the
+    [whisper] extra is absent.
 
     ``speech`` is the ``[speech]`` config. Three things learned from transcribing 180 reels
     are built in:
@@ -113,23 +279,48 @@ def transcribe(audio_path: str, speech=None, model: str | None = None) -> Heard:
       about 0.5 and transcribed as nonsense. Below ``min_language_probability`` the clip is
       transcribed again in ``fallback_language``, if one is set.
     """
-    if not available():
-        raise QuarryError(
-            "audio transcription needs the [whisper] extra (pip install 'quarry-kb[whisper]')"
-        )
     from quarry.config import SpeechConfig
 
     speech = speech or SpeechConfig()
     if model:
         speech = SpeechConfig(**{**speech.__dict__, "model": model})
-    audio = _samples(audio_path)
-    text, info = _recognise(audio, speech, None)
+    local = available()
+    if not speech.service_url and not local:
+        raise QuarryError(
+            "audio transcription needs the [whisper] extra (pip install 'quarry-kb[whisper]') "
+            "or a transcription service ([speech] service_url)"
+        )
+    backend, service_error = "local", ""
+    text, info = "", None
+    if speech.service_url:
+        try:
+            payload = _upload(audio_path)
+            text, info = _remote(payload, speech, None)
+            backend = "service"
+        except Exception as e:  # noqa: BLE001 - any failure of the service means fall back
+            service_error = f"{type(e).__name__}: {' '.join(str(e).split())[:120]}"
+            if not local:
+                raise QuarryError(
+                    f"the transcription service failed ({service_error}) and the local "
+                    "model is not installed (pip install 'quarry-kb[whisper]')"
+                ) from e
+    if backend == "service":
+
+        def again(language):
+            return _remote(payload, speech, language)
+    else:
+        audio = _samples(audio_path)
+
+        def again(language):
+            return _recognise(audio, speech, language)
+
+        text, info = again(None)
     forced = ""
     prob = float(getattr(info, "language_probability", 0.0) or 0.0)
     lang = getattr(info, "language", "") or ""
     fallback = speech.fallback_language
     if text and fallback and lang != fallback and prob < speech.min_language_probability:
-        text, info = _recognise(audio, speech, fallback)
+        text, info = again(fallback)
         forced = fallback
     duration = float(getattr(info, "duration", 0.0) or 0.0)
     speech_s = float(getattr(info, "duration_after_vad", duration) or 0.0)
@@ -145,7 +336,11 @@ def transcribe(audio_path: str, speech=None, model: str | None = None) -> Heard:
     out.language_probability = prob
     out.duration = duration
     out.speech_seconds = speech_s
-    out.model = speech.model
+    served = speech.service_model or "service default"
+    out.model = served if backend == "service" else speech.model
+    out.backend = backend
+    out.dropped_segments = int(getattr(info, "dropped", 0) or 0)
+    out.service_error = service_error
     out.forced_language = forced
     out.withheld = withheld
     return out

@@ -29,7 +29,9 @@ pip install quarry-kb               # core only (PyYAML); add adapters as extras
 
 Adapters (each an extra): `youtube` (transcript + Whisper fallback), `web`,
 `github` (gitingest), `pdf` (PyMuPDF4LLM + OCR), `instagram`, plus `whisper` for
-local audio transcription. Adapters extract raw content deterministically — no LLM.
+local audio transcription (or point `[speech] service_url` at a transcription server with
+OpenAI's `/v1/audio/transcriptions` route, e.g. whisper.cpp's on a GPU; the local model,
+if installed, is the fallback). Adapters extract raw content deterministically — no LLM.
 The core needs no API key; a few adapters take *optional* credentials (e.g. Instagram
 cookies for private posts) — see each adapter's module docstring for setup.
 
