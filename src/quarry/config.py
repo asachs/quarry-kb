@@ -172,6 +172,10 @@ class WebConfig:
     # "" sends plain Python requests. Needs curl_cffi (in the [web] extra); without it the
     # adapter falls back to Python's client and the capture record says so.
     impersonate: str = "safari"
+    # When a site refuses the page, ask again as the Slack and iMessage link previews,
+    # which many sites let through. Off by default: it gets past sites that mean to keep
+    # automated readers out, so turn it on knowing that.
+    preview_agents: bool = False
 
 
 @dataclass
@@ -508,6 +512,9 @@ impersonate = "safari"        # browser whose TLS fingerprint requests carry (cu
                               # safari | chrome | firefox); "" = Python's own client, which
                               # many sites refuse on sight. Without curl_cffi installed the
                               # adapter uses Python's client and the capture record says so
+preview_agents = false        # when a site refuses the page, ask again as the Slack and
+                              # iMessage link previews. Gets past sites that mean to keep
+                              # automated readers out: turn it on knowing that
 
 [canary]
 urls = []                     # one real, stable source per adapter you rely on, chosen so

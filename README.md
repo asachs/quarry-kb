@@ -96,7 +96,7 @@ writes a fully-commented default. Tables:
 | | `stage` | `scoped` (default: only this ingest's raw, assets, article, index and files linking to it) \| `all` |
 | | `auto_index` | add the article to `index_file` under the heading that holds its folder's entries |
 | `[youtube]` | `comments`, `top_comments` | capture pinned + top comments into the raw |
-| `[web]` | `impersonate` | browser whose TLS fingerprint requests carry (needs curl_cffi) |
+| `[web]` | `impersonate`, `preview_agents` | browser whose TLS fingerprint requests carry (needs curl_cffi); ask again as a link preview when a site refuses the page |
 | `[instagram]` | `media`, `keep_video`, `frame_interval`, `max_frames`, `ocr` | save carousel slides / reel frames next to the raw and OCR them (tesseract) |
 
 See [`examples/quarry.toml`](examples/quarry.toml) for the annotated default.

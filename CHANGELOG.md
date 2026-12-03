@@ -15,12 +15,16 @@ All notable changes to Quarry are documented here. The format follows
   `quarry doctor` checks for it.
 
 ### Added
-- A refused page (HTTP 202, 401, 403, 405 or 429, or an Anubis or Akamai bot check) fails
-  with what the site answered and how it was asked. The `page fetched` stage records how
-  the page was got (`via`), so a canary shows when a site starts turning requests away.
-  The `[canary]` comment suggests adding a page behind a bot check.
+- **`[web] preview_agents`** (off by default): when a site refuses the page (HTTP 202,
+  401, 403, 405 or 429, or an Anubis or Akamai bot check), ask again as the Slack and
+  iMessage link previews. It gets past sites that mean to keep automated readers out, so it
+  is a choice to make knowingly.
+- The `page fetched` stage records how the page was got and every refusal on the way
+  (`via`), so a canary shows when a site starts turning requests away. A refused page
+  fails with each attempt listed. The `[canary]` comment suggests adding a page behind a
+  bot check.
 
-The idea comes from [sharp-search](https://github.com/Belluxx/sharp-search) (MIT).
+Both ideas come from [sharp-search](https://github.com/Belluxx/sharp-search) (MIT).
 
 ## [0.11.0]
 
