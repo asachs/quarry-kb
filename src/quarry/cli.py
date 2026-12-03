@@ -218,6 +218,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "pip install 'quarry-kb[web]'",
             hard=False,
         )
+        if cfg.web.impersonate:
+            check(
+                f"web adapter can fetch as {cfg.web.impersonate} (curl_cffi)",
+                _module_present("curl_cffi"),
+                "pip install 'quarry-kb[web]' (without it pages are fetched by Python's own "
+                "client, which many sites refuse)",
+                hard=False,
+            )
     if "instagram" in enabled:
         check(
             "instagram adapter dep (curl_cffi for yt-dlp impersonation)",

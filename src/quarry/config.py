@@ -166,6 +166,19 @@ class SpeechConfig:
 
 
 @dataclass
+class WebConfig:
+    # Browser whose TLS fingerprint the web adapter's requests carry (a curl_cffi target:
+    # "safari", "chrome", "firefox"). Many sites turn away Python's own client on sight.
+    # "" sends plain Python requests. Needs curl_cffi (in the [web] extra); without it the
+    # adapter falls back to Python's client and the capture record says so.
+    impersonate: str = "safari"
+    # When a site refuses the page, ask again as the Slack and iMessage link previews,
+    # which many sites let through. Off by default: it gets past sites that mean to keep
+    # automated readers out, so turn it on knowing that.
+    preview_agents: bool = False
+
+
+@dataclass
 class CanaryConfig:
     # One real, stable source per adapter you rely on, chosen so that every stage should
     # succeed on it (for a reel: narration and on-screen text). `quarry canary` captures
@@ -192,6 +205,7 @@ class Config:
     github: GithubConfig
     speech: SpeechConfig
     canary: CanaryConfig
+    web: WebConfig
 
 
 # Maps a quarry.toml table name to its dataclass + the Config attribute it fills.
@@ -208,6 +222,7 @@ _TABLES: dict[str, tuple[type, str]] = {
     "github": (GithubConfig, "github"),
     "speech": (SpeechConfig, "speech"),
     "canary": (CanaryConfig, "canary"),
+    "web": (WebConfig, "web"),
 }
 
 
@@ -492,11 +507,21 @@ service_model = ""            # what the service runs, for the record (it does n
 service_timeout = 300.0
 max_no_speech_prob = 0.8      # drop service segments it marks as probably not speech
 
+[web]
+impersonate = "safari"        # browser whose TLS fingerprint requests carry (curl_cffi target:
+                              # safari | chrome | firefox); "" = Python's own client, which
+                              # many sites refuse on sight. Without curl_cffi installed the
+                              # adapter uses Python's client and the capture record says so
+preview_agents = false        # when a site refuses the page, ask again as the Slack and
+                              # iMessage link previews. Gets past sites that mean to keep
+                              # automated readers out: turn it on knowing that
+
 [canary]
 urls = []                     # one real, stable source per adapter you rely on, chosen so
                               # every stage should succeed on it. `quarry canary` captures
                               # each (storing nothing) and fails on any empty or failed
-                              # stage; schedule it daily
+                              # stage; schedule it daily. For web, add a page behind a bot
+                              # check too, so a fetch that starts being refused shows up
 max_age_hours = 36            # `quarry doctor` complains when the last run is older
 """
 
