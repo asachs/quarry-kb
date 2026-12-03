@@ -244,6 +244,126 @@ def test_web_missing_extra(monkeypatch):
         WebAdapter()._extract("<html></html>", "https://x")
 
 
+# --- web: how the page is asked for ------------------------------------------
+
+
+def _web(monkeypatch, answers, **settings):
+    """A WebAdapter whose requests get ``answers`` in order; returns (adapter, calls)."""
+    from quarry.adapters import web
+    from quarry.config import WebConfig
+
+    a = WebAdapter()
+    monkeypatch.setattr(a, "_settings", lambda: WebConfig(**settings))
+    monkeypatch.setattr(web, "_curl_cffi", lambda: object())
+    calls = []
+
+    def request(url, impersonate="", agent=""):
+        calls.append({"impersonate": impersonate, "agent": agent})
+        answer = answers[len(calls) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(a, "_request", request)
+    return a, calls
+
+
+def _page(status=200, body=b"<html>page</html>"):
+    from quarry.adapters.web import Response
+
+    return Response(status, body, "text/html", "utf-8")
+
+
+def test_web_asks_as_the_configured_browser(monkeypatch):
+    a, calls = _web(monkeypatch, [_page()], impersonate="chrome")
+    assert a._open("https://x/y") == (b"<html>page</html>", "text/html", "utf-8")
+    assert calls == [{"impersonate": "chrome", "agent": ""}]
+    assert a._via == "as chrome"
+
+
+def test_web_without_curl_cffi_says_so(monkeypatch):
+    from quarry.adapters import web
+
+    a, _ = _web(monkeypatch, [_page()])
+    monkeypatch.setattr(web, "_curl_cffi", lambda: None)
+    a._open("https://x/y")
+    assert a._via == "by Python's own client (curl_cffi is not installed)"
+    a, calls = _web(monkeypatch, [_page()], impersonate="")
+    a._open("https://x/y")
+    assert a._via == "by Python's own client" and calls[0]["impersonate"] == ""
+
+
+def test_web_refusal_without_preview_agents_names_the_setting(monkeypatch):
+    a, calls = _web(monkeypatch, [_page(403)])
+    refused = r"refused the page \(HTTP 403 as safari; \[web\] preview_agents"
+    with pytest.raises(QuarryError, match=refused):
+        a._open("https://x/y")
+    assert len(calls) == 1
+
+
+def test_web_a_bot_check_answering_200_is_a_refusal(monkeypatch):
+    anubis = _page(body=b'<html><script id="anubis_version">1</script></html>')
+    a, _ = _web(monkeypatch, [anubis, _page()], preview_agents=True)
+    a._open("https://x/y")
+    assert a._via == "as the Slack link preview, after a bot check page as safari"
+
+
+def test_web_preview_agents_ask_again_and_the_record_says_how(monkeypatch):
+    a, calls = _web(
+        monkeypatch,
+        [_page(403), _page(body=b"  "), _page()],
+        preview_agents=True,
+    )
+    a._open("https://x/y")
+    assert [c["agent"][:8] for c in calls] == ["", "Slackbot", "Mozilla/"]
+    assert calls[1]["impersonate"] == ""
+    assert a._via == (
+        "as the iMessage link preview, after HTTP 403 as safari; "
+        "HTTP 200 or an empty page as the Slack link preview"
+    )
+
+
+def test_web_every_agent_refused_lists_each_try(monkeypatch):
+    a, _ = _web(
+        monkeypatch,
+        [_page(429), OSError("reset"), _page(403)],
+        preview_agents=True,
+    )
+    with pytest.raises(QuarryError) as e:
+        a._open("https://x/y")
+    msg = str(e.value)
+    assert "HTTP 429 as safari" in msg
+    assert "OSError: reset as the Slack link preview" in msg
+    assert "HTTP 403 as the iMessage link preview" in msg
+    assert "preview_agents = true" not in msg
+
+
+def test_web_a_missing_page_is_not_a_refusal(monkeypatch):
+    a, calls = _web(monkeypatch, [_page(404)], preview_agents=True)
+    with pytest.raises(QuarryError, match="HTTP 404 as safari"):
+        a._open("https://x/y")
+    assert len(calls) == 1
+
+
+def test_web_capture_record_carries_how_the_page_was_got(monkeypatch):
+    pytest.importorskip("trafilatura")
+    html = _FIXTURE_HTML.encode()
+    a, _ = _web(monkeypatch, [_page(403), _page(body=html)], preview_agents=True)
+    r = a.fetch("https://example.com/great-article")
+    fetched = r.stages[0]
+    assert fetched["name"] == "page fetched" and fetched["status"] == "ok"
+    assert fetched["via"] == "as the Slack link preview, after HTTP 403 as safari"
+    assert "fetched as the Slack link preview" in fetched["detail"]
+
+
+def test_web_settings_come_from_config(cfg):
+    from quarry.adapters import registry
+
+    a = registry.resolve_adapter(cfg, "https://example.com/post")
+    assert a._settings().impersonate == "safari"
+    assert a._settings().preview_agents is False
+
+
 # --- adapters CLI (ISC-70) --------------------------------------------------
 
 

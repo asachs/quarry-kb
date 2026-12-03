@@ -120,9 +120,19 @@ service_model = ""            # what the service runs, for the record (it does n
 service_timeout = 300.0
 max_no_speech_prob = 0.8      # drop service segments it marks as probably not speech
 
+[web]
+impersonate = "safari"        # browser whose TLS fingerprint requests carry (curl_cffi target:
+                              # safari | chrome | firefox); "" = Python's own client, which
+                              # many sites refuse on sight. Without curl_cffi installed the
+                              # adapter uses Python's client and the capture record says so
+preview_agents = false        # when a site refuses the page, ask again as the Slack and
+                              # iMessage link previews. Gets past sites that mean to keep
+                              # automated readers out: turn it on knowing that
+
 [canary]
 urls = []                     # one real, stable source per adapter you rely on, chosen so
                               # every stage should succeed on it. `quarry canary` captures
                               # each (storing nothing) and fails on any empty or failed
-                              # stage; schedule it daily
+                              # stage; schedule it daily. For web, add a page behind a bot
+                              # check too, so a fetch that starts being refused shows up
 max_age_hours = 36            # `quarry doctor` complains when the last run is older
