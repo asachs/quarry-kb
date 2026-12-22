@@ -31,3 +31,15 @@ Missing source files:  1
 --- NOT IN INDEX ---
   ai/beta.md
   misc/gamma.md
+
+--- MISSING FIELDS (a [frontmatter] required field is absent or empty): 7 ---
+  ai/alpha.md -> updated
+  ai/alpha.md -> related
+  ai/beta.md -> updated
+  ai/beta.md -> related
+  misc/gamma.md -> updated
+  misc/gamma.md -> sources
+  misc/gamma.md -> related
+
+--- BARE INDEX ENTRIES (a title and no description): 1 ---
+  ai/alpha.md

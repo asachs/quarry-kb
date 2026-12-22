@@ -31,7 +31,7 @@ import subprocess
 import tempfile
 import urllib.request
 
-from quarry import capture, transcribe
+from quarry import capture, transcribe, urls
 from quarry.adapters.base import Adapter, FetchResult
 from quarry.config import InstagramConfig
 from quarry.errors import QuarryError
@@ -114,6 +114,12 @@ def is_carousel(info: dict) -> bool:
     return info.get("_type") == "playlist" or bool(info.get("entries"))
 
 
+def is_photo_error(e: BaseException) -> bool:
+    """yt-dlp's answer when the post is a single photo. Judged on this message alone: a
+    blocked video must stay a failure, not be filed as a photo."""
+    return "there is no video in this post" in str(e).lower()
+
+
 def dedupe_ocr(items: list[tuple[str, str]]) -> list[tuple[str, str]]:
     """Drop empty OCR results and frames whose text repeats the previous frame's.
 
@@ -140,11 +146,10 @@ class InstagramAdapter(Adapter):
     name = "instagram"
 
     def matches(self, url: str) -> bool:
-        return bool(re.search(r"instagram\.com/(reel|p|tv)/", url))
+        return urls.instagram_code(url) is not None
 
     def _shortcode(self, url: str) -> str:
-        m = re.search(r"instagram\.com/(?:reel|p|tv)/([^/?#]+)", url)
-        return m.group(1) if m else url
+        return urls.instagram_code(url) or url
 
     def _speech(self):
         return getattr(self.cfg, "speech", None)
@@ -286,6 +291,47 @@ class InstagramAdapter(Adapter):
     def _tool(self, name: str) -> bool:
         return shutil.which(name) is not None
 
+    def _photo(
+        self,
+        info: dict,
+        tmp: str,
+        assets: dict[str, str],
+        stages: list[dict],
+        notes: list[str],
+        have_ocr: bool,
+    ) -> list[tuple[str, str]]:
+        """Save a single-photo post's picture and read its text. Returns the OCR items."""
+        dest = os.path.join(tmp, "photo.jpg")
+        img = best_image_url(info)
+        why = "the post's data names no image"
+        got = False
+        if img:
+            why = "the download was empty"
+            try:
+                got = self._download(img, dest)
+            except Exception as e:  # noqa: BLE001 - best-effort, never silent
+                why = capture.error_detail(e)
+        if not got:
+            notes.append("photo download failed")
+            stages.append(capture.stage("photo", capture.FAILED, why))
+            return []
+        assets["photo.jpg"] = dest
+        stages.append(capture.stage("photo", capture.OK, f"{os.path.getsize(dest):,} bytes"))
+        if not have_ocr:
+            stages.append(
+                capture.stage("on-screen text", capture.SKIPPED, "OCR is off or not installed")
+            )
+            return []
+        items = dedupe_ocr([("photo", self._ocr(dest))])
+        stages.append(
+            capture.stage(
+                "on-screen text",
+                capture.OK if items else capture.EMPTY,
+                "machine-read, check against the photo" if items else "no text in the photo",
+            )
+        )
+        return items
+
     # --- contract ---------------------------------------------------------
     def fetch(self, url: str) -> FetchResult:
         try:
@@ -373,12 +419,20 @@ class InstagramAdapter(Adapter):
         else:
             body_kind = "video"
             video = None
+            photo = False
             if tmp:
                 try:
                     video = self._video(url, tmp)
                 except Exception as e:  # noqa: BLE001 - media is best-effort, never silent
-                    notes.append("video download failed")
-                    stages.append(capture.stage("video", capture.FAILED, capture.error_detail(e)))
+                    photo = is_photo_error(e)
+                    if photo:
+                        body_kind = "photo"
+                        ocr_items = self._photo(info, tmp, assets, stages, notes, have_ocr)
+                    else:
+                        notes.append("video download failed")
+                        stages.append(
+                            capture.stage("video", capture.FAILED, capture.error_detail(e))
+                        )
                 else:
                     stages.append(
                         capture.stage(
@@ -447,7 +501,9 @@ class InstagramAdapter(Adapter):
                         )
             else:
                 stages.append(capture.stage("video", capture.SKIPPED, "media = false"))
-            if transcribe.usable(self._speech()):
+            if photo:
+                pass  # a photo has no sound to transcribe
+            elif transcribe.usable(self._speech()):
                 heard = bool(video)
                 try:
                     if video:
@@ -533,6 +589,7 @@ class InstagramAdapter(Adapter):
                 "url": url,
                 "source_id": self._shortcode(url),
                 "kind": body_kind,
+                "title_is_caption": bool(caption),
             },
             assets=assets,
             tmpdir=tmp,

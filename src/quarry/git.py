@@ -89,5 +89,39 @@ def commit_paths(root: Path, paths: list[str], message: str) -> bool:
     return True
 
 
+def ahead(root: Path) -> int:
+    """Commits on this branch that its upstream lacks, as of the last fetch. 0 when there
+    is no upstream to compare with."""
+    r = subprocess.run(
+        ["git", "rev-list", "--count", "@{upstream}..HEAD"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    return int(r.stdout.strip() or 0) if r.returncode == 0 else 0
+
+
 def push(root: Path) -> None:
+    """Push; when the remote has commits this clone lacks, merge them in and push again.
+
+    A merge, not a rebase, because the tree often holds another ingest's unfinished files:
+    git leaves those alone, or refuses before touching anything. A conflict is undone and
+    reported, and the commit stays local for the next ``finish --push`` to send.
+    """
+    try:
+        _run(["push"], root, "push")
+        return
+    except QuarryError as e:
+        if not any(s in str(e) for s in ("fetch first", "non-fast-forward")):
+            raise
+    _run(["fetch"], root, "fetch")
+    try:
+        _run(["merge", "--no-edit", "@{upstream}"], root, "merge")
+    except QuarryError as e:
+        # Fails harmlessly when the merge was refused before it began.
+        subprocess.run(["git", "merge", "--abort"], cwd=root, capture_output=True, text=True)
+        raise QuarryError(
+            "committed here but NOT pushed: the remote has newer commits that do not merge "
+            f"cleanly ({e}). Merge them by hand, then run finish --push again"
+        ) from e
     _run(["push"], root, "push")

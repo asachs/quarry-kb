@@ -4,6 +4,44 @@ All notable changes to Quarry are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Quarry adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0]
+
+From a review of a month of captures: 69 of 69 links ended with an article, and most of what
+went wrong did so after the capture.
+
+### Fixed
+- **A failed push is retried.** When the remote had newer commits, `finish --push` committed
+  and failed, and running it again said "nothing committed", exited 0 and left the commit
+  behind. A push now merges the newer commits in and tries again; a merge that conflicts is
+  undone and reported as "committed here but NOT pushed". `finish --push` with nothing new to
+  commit sends whatever the branch is ahead by.
+- **A post shared twice is recognised.** `status` and `pending` compare Instagram posts by
+  their code and YouTube videos by their id. Instagram's share keys change from month to
+  month, and 140 of 392 captures carried one the old list did not know. `/p/`, `/reel/`,
+  `/reels/`, `/tv/` and `/<user>/reel/` links to one post are now the same link, as are
+  `youtu.be`, `watch`, `shorts`, `live` and `embed`.
+- **`/reels/` and `/<user>/reel/` links reach the Instagram adapter.** They went to the web
+  adapter, which saves no video, frames or speech.
+- **A single-photo post keeps its picture** (`photo.jpg`, with OCR). It was recorded as a
+  failed video and a failed transcript, and the picture was lost. Consider adding a photo
+  post to `[canary] urls`.
+- **`related:` backlinks are committed with the article.** Only files linking to it from the
+  body were, so the rest needed a commit by hand.
+
+### Added
+- **`finish` says what failed.** A lint failure names the offending files, five per check,
+  and says how to fix an orphan. The COMPILE-SPEC asks for a backlink before `finish` when
+  orphans fail it.
+- **`[finish] refuse_caption_names`** (off by default): refuses an article named after the
+  caption of its post, and the COMPILE-SPEC asks for a subject name. Captions under six words
+  are left alone, since a short one is often the subject.
+- **`[lint] promo_marker`** (off by default), check name `promo`: an article whose source says
+  "comment X and I'll send it" must carry the marker, and so must its index entry.
+- **Four more lint checks**, printed only when they find something and gates only when named
+  in `fail_on`: `required_fields` (a `[frontmatter] required` field is absent; an explicit
+  empty list counts as present), `raw_links` and `index_links` (dead links into raw/ and in
+  the index), and `bare_index` (an entry with no description).
+
 ## [0.11.0]
 
 ### Added

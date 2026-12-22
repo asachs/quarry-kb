@@ -12,8 +12,9 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import unquote
 
-from quarry import frontmatter
+from quarry import frontmatter, promo
 from quarry.config import Config
 from quarry.errors import QuarryError
 
@@ -30,6 +31,11 @@ _CHECK_ATTR = {
     "wikilinks": "wikilinks",
     "verification": "bad_verification",
     "unmanaged_raw": "unmanaged_raw",
+    "required_fields": "missing_fields",
+    "raw_links": "broken_raw",
+    "index_links": "broken_index",
+    "promo": "unflagged_promo",
+    "bare_index": "bare_index",
 }
 
 
@@ -53,6 +59,15 @@ class LintResult:
     # URL captures written since `managed_since` that did not come through `ingest`.
     unmanaged_raw: list[str] = field(default_factory=list)
     orphan_related: dict[str, int] = field(default_factory=dict)
+    # articles lacking a `[frontmatter] required` field
+    missing_fields: list[tuple[str, str]] = field(default_factory=list)
+    # links into raw/ that lead nowhere
+    broken_raw: list[tuple[str, str]] = field(default_factory=list)
+    # links in the index that lead nowhere, and entries that are only a title
+    broken_index: list[str] = field(default_factory=list)
+    bare_index: list[str] = field(default_factory=list)
+    # articles from a "comment X and I'll send it" post without the promo marker
+    unflagged_promo: list[tuple[str, str]] = field(default_factory=list)
     total_articles: int = 0
     total_links: int = 0
     report: str = ""
@@ -65,6 +80,24 @@ class LintResult:
 
     def summary(self, fail_on: list[str]) -> str:
         return ", ".join(f"{self.count(c)} {c}" for c in fail_on if c in _CHECK_ATTR)
+
+    def details(self, fail_on: list[str], limit: int = 5) -> str:
+        """The offending items of the failing checks, one per line, with the fix where it is
+        not obvious. What an agent needs to put it right without a second command."""
+        lines: list[str] = []
+        for c in fail_on:
+            items = getattr(self, _CHECK_ATTR[c]) if c in _CHECK_ATTR else []
+            for it in items[:limit]:
+                text = it if isinstance(it, str) else " -> ".join(str(x) for x in it)
+                lines.append(f"\n  {c}: {text}")
+            if len(items) > limit:
+                lines.append(f"\n  {c}: ... {len(items) - limit} more (`quarry lint`)")
+            if items and c == "orphans":
+                lines.append(
+                    "\n    fix: link to it from the body of an article about the same thing "
+                    "(an entry in `related:` does not count)"
+                )
+        return "".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -375,6 +408,102 @@ def _unmanaged_raw(cfg: Config) -> list[str]:
     return out
 
 
+# `](target)` or `](<target with spaces>)`, one level of parentheses allowed in the target.
+_LINK_TARGET = re.compile(r"\]\((?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))(?:\s+\"[^\"]*\")?\)")
+
+
+def _without_code(content: str) -> str:
+    return _CODE_SPAN.sub("", _FENCE.sub("", content))
+
+
+def _local_targets(content: str) -> list[str]:
+    """Every relative link target outside code, without its `#fragment`, percent-decoded."""
+    out = []
+    for m in _LINK_TARGET.finditer(_without_code(content)):
+        t = m.group(1) or m.group(2)
+        if re.match(r"[a-z][a-z0-9+.-]*:", t, re.I) or t.startswith("#"):
+            continue
+        out.append(unquote(t.split("#", 1)[0]))
+    return out
+
+
+def _broken_raw(content: str, path: Path, cfg: Config) -> list[str]:
+    raw = (cfg.root / cfg.store.raw).resolve()
+    bad = []
+    for t in _local_targets(content):
+        p = (path.parent / t).resolve()
+        # `../raw/x` from two folders down resolves beside raw/, not into it: judge by the
+        # name as well, or a link one level short passes as somebody else's problem.
+        meant = t.lstrip("./").startswith(f"{cfg.store.raw}/")
+        if (meant or p.is_relative_to(raw)) and not p.exists():
+            bad.append(t)
+    return bad
+
+
+_BARE_ENTRY = re.compile(r"\s*[-*] \[[^\]]*\]\(([^)\s]+\.md)\)\s*")
+
+
+def _index_problems(index: Path) -> tuple[list[str], list[str]]:
+    """(dead links, entries that are only a title) in the index file."""
+    if not index.exists():
+        return [], []
+    text = index.read_text(encoding="utf-8")
+    dead = [t for t in _local_targets(text) if not (index.parent / t).exists()]
+    bare = [m.group(1) for m in map(_BARE_ENTRY.fullmatch, text.split("\n")) if m]
+    return sorted(dead), sorted(bare)
+
+
+def _missing_fields(fm: dict, required: list[str]) -> list[str]:
+    # An explicit empty list is a statement ("no sources"); an absent key is an oversight.
+    return [k for k in required if fm.get(k) in (None, "")]
+
+
+def _unflagged_promo(articles: list[str], wiki: Path, cfg: Config) -> list[tuple[str, str]]:
+    """Articles compiled from a "comment X and I'll send it" post that lack the marker, in
+    the article itself or in its index entry."""
+    # The emoji's variation selector is invisible and comes and goes between editors.
+    marker = cfg.lint.promo_marker.strip().rstrip("\ufe0f")
+    if not marker:
+        return []
+    index = wiki / cfg.lint.index_file if cfg.lint.index_file else None
+    entries = index.read_text(encoding="utf-8").split("\n") if index and index.exists() else []
+    out = []
+    for a in articles:
+        bait = None
+        for s in _sources(wiki / a, cfg.frontmatter.sources_field):
+            p = cfg.root / s
+            if _is_local_source(s) and p.suffix == ".md" and p.is_file():
+                bait = promo.comment_bait(p.read_text(encoding="utf-8", errors="replace"))
+                if bait:
+                    break
+        if not bait:
+            continue
+        if marker not in (wiki / a).read_text(encoding="utf-8"):
+            out.append((a, f'no {marker} in the article; its source says "{bait}"'))
+        entry = next((ln for ln in entries if f"]({a})" in ln), None)
+        if entry is not None and marker not in entry:
+            out.append((a, f"no {marker} on its index entry"))
+    return out
+
+
+def _extra_sections(result: LintResult) -> str:
+    """Report text for the checks that print only when they found something."""
+    lines: list[str] = []
+    for title, items in (
+        ("MISSING FIELDS (a [frontmatter] required field is absent or empty)", "missing_fields"),
+        ("DEAD LINKS INTO RAW", "broken_raw"),
+        ("DEAD LINKS IN THE INDEX", "broken_index"),
+        ("BARE INDEX ENTRIES (a title and no description)", "bare_index"),
+        ("PROMOTIONAL SOURCE NOT FLAGGED", "unflagged_promo"),
+    ):
+        found = getattr(result, items)
+        if found:
+            lines += [f"--- {title}: {len(found)} ---"]
+            lines += [f"  {x if isinstance(x, str) else ' -> '.join(x)}" for x in found]
+            lines += [""]
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # run
 # ---------------------------------------------------------------------------
@@ -401,6 +530,8 @@ def run(cfg: Config) -> LintResult:
     bad_verification: list[tuple[str, str]] = []
     unverified: list[str] = []
     related_in: dict[str, set[str]] = defaultdict(set)
+    missing_fields: list[tuple[str, str]] = []
+    broken_raw: list[tuple[str, str]] = []
     for a in articles:
         content = (wiki / a).read_text(encoding="utf-8")
         if cfg.lint.frontmatter_check:
@@ -419,6 +550,9 @@ def run(cfg: Config) -> LintResult:
                 bad_verification.append((a, why_v))
             elif fm.get(cfg.frontmatter.verification_field) == "unverified":
                 unverified.append(a)
+        absent = _missing_fields(frontmatter.parse(content), cfg.frontmatter.required)
+        missing_fields += [(a, k) for k in absent]
+        broken_raw += [(a, t) for t in _broken_raw(content, wiki / a, cfg)]
         if cfg.lint.wikilinks:
             n_wl = _wikilink_count(content)
             if n_wl:
@@ -507,6 +641,14 @@ def run(cfg: Config) -> LintResult:
         total_links=total_links,
         report=report,
     )
+    result.missing_fields = missing_fields
+    result.broken_raw = broken_raw
+    if index:
+        result.broken_index, result.bare_index = _index_problems(wiki / index)
+    result.unflagged_promo = _unflagged_promo(articles, wiki, cfg)
+    extra = _extra_sections(result)
+    if extra:
+        result.report = result.report.rstrip("\n") + "\n\n" + extra
     result.unmanaged_raw = _unmanaged_raw(cfg)
     if result.unmanaged_raw:
         lines = [f"Unmanaged captures:    {len(result.unmanaged_raw)}", ""]

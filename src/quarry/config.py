@@ -97,6 +97,9 @@ class LintConfig:
     # Report links that rank far from either article's nearest neighbours (never a gate).
     link_relevance: bool = False
     weak_link_rank: int = 50  # a link is weak when it ranks beyond this in both directions
+    # Flag an article whose source asks readers to comment a word to be sent something, when
+    # the article or its index entry lacks this marker. "" disables the check.
+    promo_marker: str = ""
     index_file: str = "index.md"  # "" disables the not-in-index check
     fail_on: list[str] = field(default_factory=lambda: ["broken_links", "missing_sources"])
 
@@ -110,6 +113,8 @@ class FinishConfig:
     auto_index: bool = False  # add a missing index entry for the article on finish
     # Stamp `verification: unverified` on an article whose source has images beside it.
     auto_verification: bool = False
+    # Refuse an article whose file name is the caption of the post it was compiled from.
+    refuse_caption_names: bool = False
 
 
 @dataclass
@@ -430,11 +435,15 @@ link_relevance = false        # report cross-links that look like padding: the t
                               # rank far from each other's nearest neighbours (a prompt to
                               # look, never a gate; `quarry links` lists them)
 weak_link_rank = 50           # weak = ranks beyond this in both directions
+promo_marker = ""             # e.g. "⚠️": an article whose source says "comment X and I'll send
+                              # it" must carry this marker, and so must its index entry
 index_file = "index.md"       # "" disables the not-in-index check
 fail_on = ["broken_links", "missing_sources"]   # which checks make finish/lint exit non-zero
 # add "groundedness" to fail_on to make finish ABORT on ungrounded terms (else advisory-only)
 # other fail_on names: "orphans", "not_indexed", "raw_layout", "related", "frontmatter",
-# "wikilinks", "verification"
+# "wikilinks", "verification", "unmanaged_raw", "required_fields" (a [frontmatter] required field
+# is missing), "raw_links" (a dead link into raw/), "index_links" (a dead link in the index),
+# "promo", "bare_index" (an index entry with no description)
 
 [finish]
 # what `quarry finish` does after provenance + lint pass
@@ -447,6 +456,8 @@ auto_index = false            # add the article to [lint] index_file if it is mi
                               # the heading whose entries share its wiki folder)
 auto_verification = false     # stamp `verification: unverified` on an article whose source has
                               # images beside it and that carries no status yet
+refuse_caption_names = false  # refuse an article whose file name is the caption of the post it
+                              # was compiled from, and ask for a subject name instead
 
 [youtube]
 # The youtube adapter always captures the video DESCRIPTION (via yt-dlp) into the raw.
