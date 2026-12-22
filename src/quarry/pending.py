@@ -15,7 +15,7 @@ import re
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from quarry import frontmatter
+from quarry import frontmatter, urls
 from quarry.config import Config
 from quarry.store import manifest_dir, raw_dir, wiki_dir
 
@@ -31,9 +31,17 @@ _SOURCE_LINE = re.compile(r"^source:\s*(.+?)\s*$", re.M)
 def normalize_url(url: str) -> str:
     """A URL reduced to what identifies the page: lower-case scheme and host, no ``www.``,
     no fragment, no tracking parameters, no trailing slash. Other query parameters stay
-    (``watch?v=`` is the identity of a YouTube video)."""
-    parts = urlsplit(url.strip().strip("\"'<>"))
+    (``watch?v=`` is the identity of a YouTube video). Instagram posts and YouTube videos
+    are reduced to their code or id, so every form of a link to one compares equal."""
+    url = url.strip().strip("\"'<>")
+    parts = urlsplit(url)
     host = parts.netloc.lower().removeprefix("www.")
+    if host.endswith("instagram.com") and (code := urls.instagram_code(url)):
+        return f"https://instagram.com/p/{code}"
+    if host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com")) and (
+        vid := urls.youtube_id(url)
+    ):
+        return f"https://youtube.com/watch?v={vid}"
     query = urlencode([(k, v) for k, v in parse_qsl(parts.query) if not _TRACKING.match(k)])
     scheme = "https" if parts.scheme.lower() in ("http", "https") else parts.scheme.lower()
     return urlunsplit((scheme, host, parts.path.rstrip("/"), query, ""))

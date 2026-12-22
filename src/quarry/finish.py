@@ -6,8 +6,9 @@ trusted: a missing article or an article that doesn't cite its source aborts.
 
 By default (``[finish] stage = "scoped"``) only this ingest's files are committed: the
 raw, its assets, the article, the index, and changed wiki files that link to the
-article (the cross-links written alongside it). Unrelated work in the tree is left
-alone, so one in-progress ingest is never swept into another's commit.
+article or name it in ``related:`` (the cross-links written alongside it).
+Unrelated work in the tree is left alone, so one in-progress ingest is never swept into
+another's commit.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import os
 import re
 from pathlib import Path
 
-from quarry import frontmatter, git, lint, manifest
+from quarry import frontmatter, git, lint, manifest, store
 from quarry.config import Config
 from quarry.errors import QuarryError
 
@@ -148,6 +149,45 @@ def _links_to(path: Path, article_abs: Path) -> bool:
     return False
 
 
+def _relates_to(cfg: Config, path: Path, article_rel: str) -> bool:
+    """Does this wiki file name the article in its ``related:`` frontmatter?"""
+    if path.suffix != ".md" or not path.exists():
+        return False
+    try:
+        fm = frontmatter.parse(path.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:  # noqa: BLE001 - unreadable frontmatter relates to nothing
+        return False
+    entries = fm.get(cfg.frontmatter.related_field) or []
+    want = article_rel.removeprefix(cfg.store.wiki.rstrip("/") + "/")
+    return want in (entries if isinstance(entries, list) else [entries])
+
+
+# A short caption can be the subject ("Same-day focaccia"); a sentence is not.
+_CAPTION_WORDS = 6
+_CAPTION_PREFIX = 40  # a name cut from a longer caption
+
+
+def caption_name_problem(m: dict, article_rel: str) -> str | None:
+    """Why the article's file name is the source's caption and not its subject, or None.
+
+    Only for sources whose title is the opening of a caption (the adapter says so with
+    ``title_is_caption``): a page or repository title usually does name the subject.
+    """
+    meta = m.get("metadata") or {}
+    if not meta.get("title_is_caption"):
+        return None
+    stem = re.sub(r"^\d{4}-\d{2}-\d{2}[_-]", "", Path(article_rel).stem)
+    caption = store.slugify(str(meta.get("title", "")))
+    if len(stem.split("-")) < _CAPTION_WORDS:
+        return None
+    if stem == caption or (len(stem) >= _CAPTION_PREFIX and caption.startswith(stem)):
+        return (
+            f"{article_rel} is named after the post's caption. Rename it for what the article "
+            "is about (update the links and the index entry), then run finish again"
+        )
+    return None
+
+
 def scoped_paths(cfg: Config, m: dict, article_rel: str) -> list[str]:
     """This ingest's files among the working tree's changes."""
     article_abs = cfg.root / article_rel
@@ -163,7 +203,13 @@ def scoped_paths(cfg: Config, m: dict, article_rel: str) -> list[str]:
             rel in own
             or rel in cited
             or str(Path(rel).parent) in asset_dirs
-            or (rel.startswith(wiki_prefix) and _links_to(cfg.root / rel, article_abs))
+            or (
+                rel.startswith(wiki_prefix)
+                and (
+                    _links_to(cfg.root / rel, article_abs)
+                    or _relates_to(cfg, cfg.root / rel, article_rel)
+                )
+            )
         ):
             picked.append(rel)
     return sorted(picked)
@@ -182,6 +228,11 @@ def run(cfg: Config, slug: str, *, article: str | None = None, push: bool = Fals
             f"(found: {sources})"
         )
 
+    if cfg.finish.refuse_caption_names:
+        why = caption_name_problem(m, article_rel)
+        if why:
+            raise QuarryError(why)
+
     indexed = add_index_entry(cfg, article_rel) if cfg.finish.auto_index else False
     marked = mark_unverified(cfg, article_rel) if cfg.finish.auto_verification else False
 
@@ -189,10 +240,13 @@ def run(cfg: Config, slug: str, *, article: str | None = None, push: bool = Fals
     if cfg.finish.run_lint:
         lint_result = lint.run(cfg)
         if lint_result.fails(cfg.lint.fail_on):
-            raise QuarryError(f"lint failed: {lint_result.summary(cfg.lint.fail_on)}")
+            raise QuarryError(
+                f"lint failed: {lint_result.summary(cfg.lint.fail_on)}"
+                f"{lint_result.details(cfg.lint.fail_on)}"
+            )
 
     should_push = push or cfg.finish.auto_push
-    committed = False
+    committed = pushed = False
     staged: list[str] = []
     if git.is_repo(cfg.root):
         message = cfg.finish.commit_template.format(slug=m["slug"])
@@ -203,13 +257,16 @@ def run(cfg: Config, slug: str, *, article: str | None = None, push: bool = Fals
         else:
             staged = scoped_paths(cfg, m, article_rel)
             committed = git.commit_paths(cfg.root, staged, message)
-        if committed and should_push:
+        # Not only when this run committed: a push that failed last time left its commit
+        # here, and running finish again is how it gets sent.
+        if should_push and (committed or git.ahead(cfg.root)):
             git.push(cfg.root)
+            pushed = True
 
     return {
         "article": article_rel,
         "committed": committed,
-        "pushed": committed and should_push,
+        "pushed": pushed,
         "lint": lint_result,
         "indexed": indexed,
         "marked_unverified": marked,

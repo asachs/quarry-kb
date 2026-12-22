@@ -28,10 +28,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.request
+from urllib.parse import parse_qs, urlsplit
 
-from quarry import capture, transcribe
+from quarry import capture, transcribe, urls
 from quarry.adapters.base import Adapter, FetchResult
 from quarry.config import InstagramConfig
 from quarry.errors import QuarryError
@@ -98,20 +100,63 @@ def post_date(info: dict) -> str:
     return _dt.date.today().isoformat()
 
 
+def is_cropped(url: str) -> bool:
+    """True for an image URL that asks Instagram's CDN for a cut-out of the picture:
+    its ``stp`` parameter starts with a crop box, e.g. ``c0.248.1504.1504a_dst-jpg``."""
+    stp = parse_qs(urlsplit(url).query).get("stp", [""])[0]
+    return re.match(r"c\d+\.\d+\.\d+\.\d+", stp) is not None
+
+
 def best_image_url(entry: dict) -> str | None:
-    """Largest thumbnail of a carousel entry (the slide image itself)."""
+    """The fullest image of a post or carousel slide.
+
+    An uncropped image beats a square cut-out of any size; then the largest wins. Instagram
+    often gives no sizes at all. yt-dlp lists its images worst first and repeats the best one
+    as ``thumbnail``, so that one is used, or the last uncropped image in the list.
+    """
     thumbs = [t for t in entry.get("thumbnails") or [] if t.get("url")]
-    if thumbs:
+    main = entry.get("thumbnail")
+    whole = [t for t in thumbs if not is_cropped(t["url"])]
+    if not whole and main and not is_cropped(main):
+        return main
+    pool = whole or thumbs
+    if not pool:
+        return main
 
-        def size(t: dict) -> tuple[int, int]:
-            return ((t.get("width") or 0) * (t.get("height") or 0), t.get("preference") or 0)
+    def size(t: dict) -> tuple[int, int]:
+        return ((t.get("width") or 0) * (t.get("height") or 0), t.get("preference") or 0)
 
-        return max(thumbs, key=size)["url"]
-    return entry.get("thumbnail")
+    best = max(pool, key=size)
+    if size(best) > (0, 0):
+        return best["url"]
+    if main and (is_cropped(main) == (not whole)):
+        return main
+    return pool[-1]["url"]
 
 
 def is_carousel(info: dict) -> bool:
     return info.get("_type") == "playlist" or bool(info.get("entries"))
+
+
+def is_photo_error(e: BaseException) -> bool:
+    """yt-dlp's answer when the post is a single photo. Judged on this message alone: a
+    blocked video must stay a failure, not be filed as a photo."""
+    return "there is no video in this post" in str(e).lower()
+
+
+class YtdlpLog:
+    """Keeps yt-dlp from printing "ERROR: ... There is no video in this post" for a photo
+    post, which is captured fine and would read as a failure. Other errors still print."""
+
+    def debug(self, msg: str) -> None:
+        pass
+
+    def warning(self, msg: str) -> None:
+        pass
+
+    def error(self, msg: str) -> None:
+        if not is_photo_error(Exception(msg)):
+            print(msg, file=sys.stderr)
 
 
 def dedupe_ocr(items: list[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -140,11 +185,10 @@ class InstagramAdapter(Adapter):
     name = "instagram"
 
     def matches(self, url: str) -> bool:
-        return bool(re.search(r"instagram\.com/(reel|p|tv)/", url))
+        return urls.instagram_code(url) is not None
 
     def _shortcode(self, url: str) -> str:
-        m = re.search(r"instagram\.com/(?:reel|p|tv)/([^/?#]+)", url)
-        return m.group(1) if m else url
+        return urls.instagram_code(url) or url
 
     def _speech(self):
         return getattr(self.cfg, "speech", None)
@@ -189,6 +233,7 @@ class InstagramAdapter(Adapter):
             "format": "b[ext=mp4]/b",
             "outtmpl": os.path.join(dest_dir, "video.%(ext)s"),
             "quiet": True,
+            "logger": YtdlpLog(),
             "noprogress": True,
             "no_warnings": True,
             **_cookie_opts(),
@@ -286,6 +331,47 @@ class InstagramAdapter(Adapter):
     def _tool(self, name: str) -> bool:
         return shutil.which(name) is not None
 
+    def _photo(
+        self,
+        info: dict,
+        tmp: str,
+        assets: dict[str, str],
+        stages: list[dict],
+        notes: list[str],
+        have_ocr: bool,
+    ) -> list[tuple[str, str]]:
+        """Save a single-photo post's picture and read its text. Returns the OCR items."""
+        dest = os.path.join(tmp, "photo.jpg")
+        img = best_image_url(info)
+        why = "the post's data names no image"
+        got = False
+        if img:
+            why = "the download was empty"
+            try:
+                got = self._download(img, dest)
+            except Exception as e:  # noqa: BLE001 - best-effort, never silent
+                why = capture.error_detail(e)
+        if not got:
+            notes.append("photo download failed")
+            stages.append(capture.stage("photo", capture.FAILED, why))
+            return []
+        assets["photo.jpg"] = dest
+        stages.append(capture.stage("photo", capture.OK, f"{os.path.getsize(dest):,} bytes"))
+        if not have_ocr:
+            stages.append(
+                capture.stage("on-screen text", capture.SKIPPED, "OCR is off or not installed")
+            )
+            return []
+        items = dedupe_ocr([("photo", self._ocr(dest))])
+        stages.append(
+            capture.stage(
+                "on-screen text",
+                capture.OK if items else capture.EMPTY,
+                "machine-read, check against the photo" if items else "no text in the photo",
+            )
+        )
+        return items
+
     # --- contract ---------------------------------------------------------
     def fetch(self, url: str) -> FetchResult:
         try:
@@ -373,12 +459,20 @@ class InstagramAdapter(Adapter):
         else:
             body_kind = "video"
             video = None
+            photo = False
             if tmp:
                 try:
                     video = self._video(url, tmp)
                 except Exception as e:  # noqa: BLE001 - media is best-effort, never silent
-                    notes.append("video download failed")
-                    stages.append(capture.stage("video", capture.FAILED, capture.error_detail(e)))
+                    photo = is_photo_error(e)
+                    if photo:
+                        body_kind = "photo"
+                        ocr_items = self._photo(info, tmp, assets, stages, notes, have_ocr)
+                    else:
+                        notes.append("video download failed")
+                        stages.append(
+                            capture.stage("video", capture.FAILED, capture.error_detail(e))
+                        )
                 else:
                     stages.append(
                         capture.stage(
@@ -447,7 +541,9 @@ class InstagramAdapter(Adapter):
                         )
             else:
                 stages.append(capture.stage("video", capture.SKIPPED, "media = false"))
-            if transcribe.usable(self._speech()):
+            if photo:
+                pass  # a photo has no sound to transcribe
+            elif transcribe.usable(self._speech()):
                 heard = bool(video)
                 try:
                     if video:
@@ -533,6 +629,7 @@ class InstagramAdapter(Adapter):
                 "url": url,
                 "source_id": self._shortcode(url),
                 "kind": body_kind,
+                "title_is_caption": bool(caption),
             },
             assets=assets,
             tmpdir=tmp,

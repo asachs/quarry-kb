@@ -49,6 +49,9 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     res = ingest.run(cfg, args.url, topic=args.topic, force=args.force)
     m = res["manifest"]
     target = res["target_wiki_path"] or f"{cfg.store.wiki}/<topic>/{res['slug']}.md"
+    if cfg.finish.refuse_caption_names and (m.get("metadata") or {}).get("title_is_caption"):
+        folder = target.rsplit("/", 1)[0]
+        target = f"{folder}/<subject>.md — name it for what the article is about, not the caption"
     print(f"✓ raw written: {res['raw_path']}")
     print(f"✓ manifest:    {cfg.store.manifest_dir}/{res['slug']}.json")
     print("\nCOMPILE-SPEC (write the wiki article, then run `quarry finish`):")
@@ -76,6 +79,13 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         print(f"  media ({len(assets)}):       {folder}/  — listed in the raw's ## Media section")
         print("                    images are saved; read them only where the raw's OCR")
         print("                    text doesn't already cover what matters")
+    if "orphans" in cfg.lint.fail_on:
+        print("  BEFORE finish: link to the new article from the BODY of at least one article")
+        print("                    that is really about the same thing; finish refuses an orphan,")
+        print("                    and commits those edits together with the article")
+    if m.get("promo"):
+        print(f"  PROMOTIONAL SOURCE: it asks for a comment (\"{m['promo']}\")")
+        print(f"                    mark the article and its index entry {cfg.lint.promo_marker}")
     cands = m.get("related_candidates") or []
     if cands:
         print("  link candidates (keyword matches: candidates, not instructions; many are noise):")
@@ -103,7 +113,11 @@ def cmd_finish(args: argparse.Namespace) -> int:
     res = finish.run(cfg, args.slug, article=args.article, push=args.push)
     state = "committed" + (" + pushed" if res["pushed"] else "")
     if not res["committed"]:
-        state = "verified (nothing committed — not a git repo or no changes)"
+        state = (
+            "nothing new to commit, pushed what an earlier run had committed"
+            if res["pushed"]
+            else "verified (nothing committed — not a git repo or no changes)"
+        )
     print(f"✓ provenance verified, lint clean, {state}: {res['article']}")
     if res.get("indexed"):
         print(f"✓ added to {cfg.lint.index_file}")

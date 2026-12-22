@@ -13,7 +13,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from quarry import capture, discovery, manifest, store
+from quarry import capture, discovery, manifest, promo, store
 from quarry.adapters import registry
 from quarry.config import Config
 from quarry.errors import QuarryError
@@ -133,6 +133,8 @@ def _store_result(
     )
     if discovery.last_diag:
         m["discovery"] = dict(discovery.last_diag)
+    if cfg.lint.promo_marker and (bait := promo.comment_bait(content)):
+        m["promo"] = bait
     m["stages"] = stages
     m["tools"] = capture.tool_versions()
     if stored:
