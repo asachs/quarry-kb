@@ -25,6 +25,9 @@ went wrong did so after the capture.
 - **A single-photo post keeps its picture** (`photo.jpg`, with OCR). It was recorded as a
   failed video and a failed transcript, and the picture was lost. Consider adding a photo
   post to `[canary] urls`.
+- **Pictures are saved whole.** Instagram gives no image sizes for many posts, and Quarry then
+  kept the first image listed, a square cut-out of a taller picture. Carousel slides saved by
+  earlier versions can be missing their top and bottom; capture those posts again to get them.
 - **`related:` backlinks are committed with the article.** Only files linking to it from the
   body were, so the rest needed a commit by hand.
 

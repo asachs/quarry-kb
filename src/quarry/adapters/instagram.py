@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+from urllib.parse import parse_qs, urlsplit
 
 from quarry import capture, transcribe, urls
 from quarry.adapters.base import Adapter, FetchResult
@@ -99,16 +100,38 @@ def post_date(info: dict) -> str:
     return _dt.date.today().isoformat()
 
 
+def is_cropped(url: str) -> bool:
+    """True for an image URL that asks Instagram's CDN for a cut-out of the picture:
+    its ``stp`` parameter starts with a crop box, e.g. ``c0.248.1504.1504a_dst-jpg``."""
+    stp = parse_qs(urlsplit(url).query).get("stp", [""])[0]
+    return re.match(r"c\d+\.\d+\.\d+\.\d+", stp) is not None
+
+
 def best_image_url(entry: dict) -> str | None:
-    """Largest thumbnail of a carousel entry (the slide image itself)."""
+    """The fullest image of a post or carousel slide.
+
+    An uncropped image beats a square cut-out of any size; then the largest wins. Instagram
+    often gives no sizes at all. yt-dlp lists its images worst first and repeats the best one
+    as ``thumbnail``, so that one is used, or the last uncropped image in the list.
+    """
     thumbs = [t for t in entry.get("thumbnails") or [] if t.get("url")]
-    if thumbs:
+    main = entry.get("thumbnail")
+    whole = [t for t in thumbs if not is_cropped(t["url"])]
+    if not whole and main and not is_cropped(main):
+        return main
+    pool = whole or thumbs
+    if not pool:
+        return main
 
-        def size(t: dict) -> tuple[int, int]:
-            return ((t.get("width") or 0) * (t.get("height") or 0), t.get("preference") or 0)
+    def size(t: dict) -> tuple[int, int]:
+        return ((t.get("width") or 0) * (t.get("height") or 0), t.get("preference") or 0)
 
-        return max(thumbs, key=size)["url"]
-    return entry.get("thumbnail")
+    best = max(pool, key=size)
+    if size(best) > (0, 0):
+        return best["url"]
+    if main and (is_cropped(main) == (not whole)):
+        return main
+    return pool[-1]["url"]
 
 
 def is_carousel(info: dict) -> bool:

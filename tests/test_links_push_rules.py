@@ -8,7 +8,7 @@ import pytest
 
 from quarry import config, finish, git, lint, manifest, pending, promo, transcribe, urls
 from quarry.adapters import registry
-from quarry.adapters.instagram import InstagramAdapter
+from quarry.adapters.instagram import InstagramAdapter, best_image_url
 from quarry.cli import main
 from quarry.errors import QuarryError
 
@@ -114,6 +114,44 @@ def test_photo_download_error_is_recorded(monkeypatch):
     r = a.fetch("https://www.instagram.com/p/DhK/")
     bad = next(s for s in r.stages if s["name"] == "photo")
     assert bad["status"] == "failed" and "gone" in bad["detail"] and r.assets == {}
+
+
+CDN = "https://cdn.example/a.jpg?_nc_cat=1&stp="
+SQUARE = {"url": CDN + "c0.248.1504.1504a_dst-jpg_e35_s1080x1080_tt6"}
+SMALL_SQUARE = {"url": CDN + "c0.248.1504.1504a_dst-jpg_e35_s150x150_tt6"}
+SCALED = {"url": CDN + "dst-jpg_e35_p1080x1080_tt6"}
+FULL = {"url": CDN + "dst-jpg_e35_tt6"}
+
+
+@pytest.mark.parametrize(
+    ("entry", "want"),
+    [
+        # what yt-dlp returns for a tall post: no sizes, square cut-outs first
+        ({"thumbnails": [SQUARE, SMALL_SQUARE, SCALED, FULL], "thumbnail": FULL["url"]}, FULL),
+        ({"thumbnails": [SQUARE, SCALED, FULL]}, FULL),
+        ({"thumbnails": [SQUARE, FULL], "thumbnail": SQUARE["url"]}, FULL),
+        ({"thumbnails": [SQUARE], "thumbnail": FULL["url"]}, FULL),
+        # a small whole picture beats a big cut-out
+        (
+            {
+                "thumbnails": [
+                    SQUARE | {"width": 1080, "height": 1080},
+                    SCALED | {"width": 640, "height": 800},
+                ]
+            },
+            SCALED,
+        ),
+        # only cut-outs on offer: better than nothing
+        ({"thumbnails": [SMALL_SQUARE, SQUARE]}, SQUARE),
+        ({"thumbnail": SQUARE["url"]}, SQUARE),
+    ],
+)
+def test_whole_picture_is_chosen_over_a_square_cut_out(entry, want):
+    assert best_image_url(entry) == want["url"]
+
+
+def test_no_image_at_all():
+    assert best_image_url({}) is None
 
 
 def test_photo_answer_is_not_printed_as_an_error(capsys):
