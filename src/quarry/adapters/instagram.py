@@ -28,6 +28,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.request
 
@@ -120,6 +121,21 @@ def is_photo_error(e: BaseException) -> bool:
     return "there is no video in this post" in str(e).lower()
 
 
+class YtdlpLog:
+    """Keeps yt-dlp from printing "ERROR: ... There is no video in this post" for a photo
+    post, which is captured fine and would read as a failure. Other errors still print."""
+
+    def debug(self, msg: str) -> None:
+        pass
+
+    def warning(self, msg: str) -> None:
+        pass
+
+    def error(self, msg: str) -> None:
+        if not is_photo_error(Exception(msg)):
+            print(msg, file=sys.stderr)
+
+
 def dedupe_ocr(items: list[tuple[str, str]]) -> list[tuple[str, str]]:
     """Drop empty OCR results and frames whose text repeats the previous frame's.
 
@@ -194,6 +210,7 @@ class InstagramAdapter(Adapter):
             "format": "b[ext=mp4]/b",
             "outtmpl": os.path.join(dest_dir, "video.%(ext)s"),
             "quiet": True,
+            "logger": YtdlpLog(),
             "noprogress": True,
             "no_warnings": True,
             **_cookie_opts(),

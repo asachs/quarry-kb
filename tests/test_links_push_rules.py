@@ -116,6 +116,18 @@ def test_photo_download_error_is_recorded(monkeypatch):
     assert bad["status"] == "failed" and "gone" in bad["detail"] and r.assets == {}
 
 
+def test_photo_answer_is_not_printed_as_an_error(capsys):
+    yt_dlp = pytest.importorskip("yt_dlp")
+    from quarry.adapters.instagram import YtdlpLog
+
+    with yt_dlp.YoutubeDL({"quiet": True, "logger": YtdlpLog()}) as y:
+        for message in (NO_VIDEO, "ERROR: [Instagram] DhK: empty media response"):
+            with pytest.raises(yt_dlp.utils.DownloadError):
+                y.report_error(message.removeprefix("ERROR: "))
+    err = capsys.readouterr().err
+    assert "no video in this post" not in err and "empty media response" in err
+
+
 # --- finish: pushing ---------------------------------------------------------------
 
 SLUG = "2026-12-01_comment-guide-and-ill-send-the-whole-thing-over"
